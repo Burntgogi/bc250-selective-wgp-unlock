@@ -3,14 +3,15 @@
 # bc250-enable-40cu.sh — Build and install a patched amdgpu for 40 CU on BC-250
 #
 # Usage:
-#   sudo ./bc250-enable-40cu.sh build     # patch + compile + install
+#   ./bc250-enable-40cu.sh build ./amdgpu.ko  # unprivileged; prints source version and SHA-256
+#   sudo ./bc250-enable-40cu.sh install SOURCE_VERSION SHA256 < ./amdgpu.ko
 #   sudo ./bc250-enable-40cu.sh enable    # set 40 CU mode and reboot
 #   sudo ./bc250-enable-40cu.sh disable   # return to stock 24 CU and reboot
 #   sudo ./bc250-enable-40cu.sh status    # show current CU state
 #   sudo ./bc250-enable-40cu.sh restore   # restore original amdgpu module
 #
-# Requirements: kernel headers, gcc, make, zstd. Must run as root on BC-250.
-# Tested on: Debian Forky kernel 6.19.14+deb14-amd64
+# Requirements: Debian kernel headers and authenticated APT metadata, gcc, make, kmod.
+# Patch baseline: Debian Forky kernel 6.19.14+deb14-amd64
 #
 # Derived from duggasco/bc250-40cu-unlock; downstream mode7 changes by this repository.
 # License: GPL-2.0-only. See ../LICENSES/GPL-2.0-only.txt.
@@ -23,7 +24,6 @@ MODPATH="${MODDIR}/kernel/drivers/gpu/drm/amd/amdgpu/amdgpu.ko"
 MODSRC=""
 BUILDDIR=""
 CONF40="/etc/modprobe.d/bc250-40cu.conf"
-BACKUP_SUFFIX=".bc250-backup-$(date +%Y%m%d)"
 BC250_PCI_ID="13fe"
 
 info()  { printf '\033[0;32m[+]\033[0m %s\n' "$*" >&2; }
@@ -114,17 +114,20 @@ check_bc250() {
     fi
 }
 
+require_unprivileged() {
+    (( EUID != 0 )) || die "Run build as a regular user, without sudo."
+}
+
+require_root() {
+    (( EUID == 0 )) || die "Run $1 with sudo."
+}
+
 check_deps() {
-    local missing=""
-    command -v gcc  >/dev/null 2>&1 || missing="${missing} gcc"
-    command -v make >/dev/null 2>&1 || missing="${missing} make"
-    command -v zstd >/dev/null 2>&1 || missing="${missing} zstd"
-    if [ ! -d "${MODDIR}/build" ]; then
-        missing="${missing} linux-headers-${KVER}"
-    fi
-    if [ -n "$missing" ]; then
-        die "Missing dependencies:${missing}"
-    fi
+    local command
+    for command in gcc make apt-cache apt-get dpkg-query dpkg-deb sha256sum modinfo; do
+        command -v "$command" >/dev/null || die "Missing dependency: $command"
+    done
+    [ -d "$MODDIR/build" ] || die "Missing linux-headers-${KVER}"
 }
 
 extract_source() {
@@ -133,8 +136,9 @@ extract_source() {
     source_dir="$(mktemp -d "${BUILDDIR}/source.XXXXXXXX")" ||
         die "Cannot create private source directory"
     info "Extracting kernel source from ${srcpkg}..."
-    if ! tar xf "$srcpkg" -C "$source_dir" --strip-components=1 \
-        --wildcards '*/drivers/gpu/drm/amd/amdgpu/'; then
+    # amdgpu's Kbuild includes makefiles and headers from sibling AMD drivers.
+    if ! tar --force-local -xf "$srcpkg" -C "$source_dir" --strip-components=1 \
+        --wildcards '*/drivers/gpu/drm/amd/'; then
         die "Failed to extract kernel source from ${srcpkg}"
     fi
     [ -f "${source_dir}/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c" ] ||
@@ -142,47 +146,101 @@ extract_source() {
     MODSRC="$source_dir"
 }
 
+kernel_source_version() {
+    local header image headers_path kernel_release status source version built_using
+    headers_path="$(readlink -e -- "$MODDIR/build")" || die "Cannot resolve the kernel headers"
+    [ "$headers_path" = "/usr/src/linux-headers-${KVER}" ] ||
+        die "The running kernel does not use the expected Debian header package"
+    kernel_release="$(cat "$headers_path/include/generated/utsrelease.h")" ||
+        die "Cannot read the installed headers' kernel release"
+    [ "$kernel_release" = "#define UTS_RELEASE \"$KVER\"" ] ||
+        die "Installed header release does not match ${KVER}"
+
+    header="$(dpkg-query -W -f='${db:Status-Status}|${source:Package}|${source:Version}' \
+        "linux-headers-${KVER}")" || die "Cannot identify the installed kernel header package"
+    IFS='|' read -r status source version <<< "$header"
+    [[ "$header" != *$'\n'* && "$status" = installed && "$source" = linux &&
+       "$version" =~ ^[0-9][0-9a-zA-Z.+:~-]*$ ]] ||
+        die "Cannot determine a unique Debian linux source version from the installed headers"
+
+    image="$(dpkg-query -S "/boot/vmlinuz-${KVER}")" || die "Cannot identify the installed kernel image package"
+    [[ "$image" != *$'\n'* && "$image" = *": /boot/vmlinuz-${KVER}" ]] ||
+        die "Cannot determine a unique installed kernel image package"
+    image="${image%: *}"
+    [[ "$image" =~ ^linux-(image|binary)-[a-zA-Z0-9.+~-]+(:[a-z0-9-]+)?$ ]] ||
+        die "Unexpected Debian kernel image package: $image"
+    image="$(dpkg-query -W -f='${db:Status-Status}|${source:Package}|${source:Version}|${Built-Using}' \
+        "$image")" || die "Cannot read metadata from the installed kernel image"
+    IFS='|' read -r status source kernel_release built_using <<< "$image"
+    [[ "$image" != *$'\n'* && "$status" = installed ]] || die "Kernel image package is not installed"
+    if [ "$source" = linux ]; then
+        [ "$kernel_release" = "$version" ] || die "Kernel image and headers have different source versions"
+    else
+        # A signed Debian image names its linux build in Built-Using.
+        [[ "$source" = linux-signed-* && "$built_using" = "linux (= $version)" ]] ||
+            die "Signed kernel image does not identify the headers' exact linux source version"
+    fi
+    printf '%s\n' "$version"
+}
+
 find_source() {
-    MODSRC=""
-    local d
-    for d in \
-        "/usr/src/linux-source-${KVER%%-*}" \
-        "/usr/src/linux-source-${KVER%%+*}" \
-        "/usr/src/linux-${KVER}" \
-        "/usr/src/linux"; do
-        if [ -f "$d/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c" ]; then
-            MODSRC="$d"
-            return 0
-        fi
-    done
+    local series version package policy repository_count metadata checksum downloaded deb_source
+    local -a packages archives
+    local -x LC_ALL=C
+    [[ "$KVER" =~ ^([0-9]+\.[0-9]+) ]] || die "Cannot determine the kernel source series"
+    series="${BASH_REMATCH[1]}"
+    version="$(kernel_source_version)" || die "Cannot verify the running kernel's source version"
+    package="linux-source-${series}"
+    policy="$(apt-cache policy "$package")" || die "Cannot read repository metadata for $package"
+    # apt-cache show can collapse identical version strings from different indexes.
+    # Count the repositories for this version in policy output before trusting a record.
+    repository_count="$(awk -v ver="$version" '
+        $1 == "***" && NF == 3 { selected = ($2 == ver); next }
+        NF == 2 && $2 ~ /^-?[0-9]+$/ { selected = ($1 == ver); next }
+        selected && $1 ~ /^-?[0-9]+$/ && $NF == "Packages" { count++ }
+        END { print count + 0 }
+    ' <<< "$policy")"
+    [ "$repository_count" = 1 ] ||
+        die "Expected one APT repository for ${package}=${version}; found $repository_count"
+    metadata="$(apt-cache show "${package}=${version}")" ||
+        die "Cannot find ${package}=${version} in the configured APT indexes"
+    checksum="$(awk -v pkg="$package" -v ver="$version" '
+        BEGIN { RS = ""; FS = "\n" }
+        {
+            name = version = hash = ""
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^Package: /) name = substr($i, 10)
+                if ($i ~ /^Version: /) version = substr($i, 10)
+                if ($i ~ /^SHA256: /) hash = substr($i, 9)
+            }
+            if (name == pkg && version == ver && hash != "") print hash
+        }
+    ' <<< "$metadata" | sort -u)"
+    [[ "$checksum" =~ ^[0-9a-f]{64}$ ]] ||
+        die "Missing or ambiguous APT SHA-256 for ${package}=${version}"
 
-    local srcpkg=""
-    local p
-    for p in \
-        "/usr/src/linux-source-${KVER%%-*}.tar.xz" \
-        "/usr/src/linux-source-${KVER%%+*}.tar.xz"; do
-        [ -f "$p" ] && srcpkg="$p" && break
-    done
-    if [ -z "$srcpkg" ]; then
-        srcpkg="$(find /usr/src -maxdepth 4 -name 'linux-source-*.tar.xz' 2>/dev/null | head -1)"
-    fi
+    info "Downloading ${package}=${version} from an authenticated APT repository..."
+    (cd "$BUILDDIR" && apt-get --no-allow-unauthenticated download "${package}=${version}" >&2) ||
+        die "Authenticated download failed for ${package}=${version}"
+    packages=("$BUILDDIR"/*.deb)
+    [[ "${#packages[@]}" = 1 && -f "${packages[0]}" && ! -L "${packages[0]}" ]] ||
+        die "Expected exactly one downloaded source package"
+    downloaded="${packages[0]}"
+    printf '%s  %s\n' "$checksum" "$downloaded" | sha256sum --check --status ||
+        die "Downloaded kernel source package SHA-256 differs from APT metadata"
 
-    if [ -n "$srcpkg" ]; then
-        extract_source "$srcpkg"
-        return 0
-    fi
+    deb_source="$(dpkg-deb -f "$downloaded" Source)" || die "Cannot read kernel source package metadata"
+    [[ "$(dpkg-deb -f "$downloaded" Package)" = "$package" &&
+       "$(dpkg-deb -f "$downloaded" Version)" = "$version" &&
+       ( "$deb_source" = linux || "$deb_source" = "linux ($version)" ) ]] ||
+        die "Downloaded package does not contain linux source from the exact installed version"
 
-    info "Kernel source not found locally. Trying apt..."
-    if command -v apt-get >/dev/null 2>&1; then
-        apt-get install -y "linux-source-${KVER%%-*}" >&2 || true
-        srcpkg="/usr/src/linux-source-${KVER%%-*}.tar.xz"
-        if [ -f "$srcpkg" ]; then
-            extract_source "$srcpkg"
-            return 0
-        fi
-    fi
-
-    die "Cannot find kernel source for ${KVER}. Install matching kernel source."
+    dpkg-deb -x "$downloaded" "$BUILDDIR/package" || die "Cannot extract the verified source package"
+    archives=("$BUILDDIR/package/usr/src/$package".tar.*)
+    [[ "${#archives[@]}" = 1 && -f "${archives[0]}" && ! -L "${archives[0]}" ]] ||
+        die "Expected exactly one source archive in the verified package"
+    extract_source "${archives[0]}"
+    SOURCE_VERSION="$version"
 }
 
 patch_source() {
@@ -312,67 +370,147 @@ build_module() {
     fi
     [ -f "$built" ] || die "Build failed - amdgpu.ko not produced"
 
-    if ! strings "$built" | grep 'bc250_cc_write_mode' >/dev/null; then
-        die "Built module missing bc250_cc_write_mode - patch failed"
-    fi
+    verify_module "$built"
 
     info "Build successful: ${built} ($(du -h "$built" | cut -f1))"
     echo "$built"
 }
 
-install_module() {
-    local built="$1"
-    local target="${MODPATH}"
-
-    if [ -f "${target}.zst" ]; then
-        target="${target}.zst"
-    elif [ ! -f "$target" ]; then
-        target="${target}.zst"
-    fi
-
-    if [ -f "$target" ] && [ ! -f "${target}${BACKUP_SUFFIX}" ]; then
-        info "Backing up original to ${target}${BACKUP_SUFFIX}"
-        cp "$target" "${target}${BACKUP_SUFFIX}"
-    fi
-
-    if [ "${target%.zst}" != "$target" ]; then
-        info "Compressing and installing module..."
-        zstd -f "$built" -o "$target"
-    else
-        cp "$built" "$target"
-    fi
-
-    depmod -a "$KVER"
-    info "Module installed at ${target}"
+module_target() {
+    local candidate target=""
+    for candidate in "$MODPATH" "$MODPATH.zst" "$MODPATH.xz"; do
+        if [[ -e "$candidate" || -L "$candidate" ]]; then
+            [[ -z "$target" && -f "$candidate" && ! -L "$candidate" ]] ||
+                die "Expected one regular installed amdgpu module for ${KVER}"
+            target="$candidate"
+        fi
+    done
+    [ -n "$target" ] || die "Cannot find the existing amdgpu module for ${KVER}"
+    printf '%s\n' "$target"
 }
 
+verify_module() {
+    local module="$1" vermagic module_name parameters
+    vermagic="$(modinfo -F vermagic "$module")" || die "Cannot read module vermagic"
+    module_name="$(modinfo -F name "$module")" || die "Cannot read module name"
+    parameters="$(modinfo -F parm "$module")" || die "Cannot read module parameters"
+    [[ "${vermagic%% *}" = "$KVER" && "$module_name" = amdgpu ]] &&
+        grep -q '^bc250_cc_write_mode:' <<< "$parameters" ||
+        die "Build is not a patched amdgpu module for the running kernel ${KVER}"
+}
+
+stage_module() {
+    local raw="$1" stage="$2" target="$3" checksum="$4"
+    cat > "$raw" || die "Cannot stage the build on the target filesystem"
+    printf '%s  %s\n' "$checksum" "$raw" | sha256sum --check --status ||
+        die "Module SHA-256 does not match the build"
+    verify_module "$raw"
+
+    case "$target" in
+        *.zst) zstd -q -c -- "$raw" > "$stage" || die "Cannot compress the module with zstd" ;;
+        *.xz)  xz --check=crc32 --lzma2=dict=1MiB -c -- "$raw" > "$stage" ||
+                   die "Cannot compress the module with xz" ;;
+        *)     mv -T -- "$raw" "$stage" || die "Cannot prepare the uncompressed module" ;;
+    esac
+    chown --reference="$target" -- "$stage" && chmod --reference="$target" -- "$stage" ||
+        die "Cannot set the staged module's ownership and permissions"
+}
+
+finish_module_transaction() {
+    local result="$1"
+    if [ "$rollback" = yes ]; then
+        if [[ "$work/previous" -ef "$target" ]] || mv -fT -- "$work/previous" "$target"; then
+            if depmod -a "$KVER"; then
+                warn "Restored the previous module and refreshed the module index."
+            else
+                err "Previous module restored at $target, but depmod failed again. Run sudo depmod -a $KVER before rebooting."
+            fi
+        else
+            err "Automatic rollback failed. The previous module is backed up at $backup."
+        fi
+    fi
+    rm -rf -- "$work"
+    return "$result"
+}
+
+replace_module() (
+    local operation="$1" argument="$2" target work backup indexed resolved active rollback=no
+    local -a backups
+    export LC_ALL=C
+    # Keep install and restore serialized on this module directory.
+    exec 9< "${MODPATH%/*}" || die "Cannot open the installed module directory"
+    flock -x 9 || die "Cannot lock the installed module directory"
+    target="$(module_target)" || die "Cannot select an unambiguous amdgpu module"
+    work="$(mktemp -d "${target%/*}/.bc250-stage.XXXXXXXX")" || die "Cannot create same-filesystem staging directory"
+    trap 'finish_module_transaction "$?"' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    if [ "$operation" = restore ]; then
+        backups=("$target".bc250-backup-*)
+        if [ -n "$argument" ]; then backups=("${target}.bc250-backup-${argument}"); fi
+        [[ -f "${backups[0]}" && ! -L "${backups[0]}" ]] || die "Cannot find a regular rollback backup"
+        cp -aT -- "${backups[0]}" "$work/replacement" || die "Cannot stage the rollback backup"
+    else
+        active="$(modinfo -k "$KVER" -n amdgpu)" || die "Cannot locate amdgpu from the module index"
+        indexed="$(readlink -e -- "$active")" && resolved="$(readlink -e -- "$target")" &&
+            [ "$indexed" = "$resolved" ] || die "The amdgpu module index points to a different module"
+        stage_module "$work/amdgpu.ko" "$work/replacement" "$target" "$argument"
+    fi
+
+    backup="${target}.bc250-backup-$(date -u +%Y%m%dT%H%M%S%NZ)-${work##*.}"
+    ln -T -- "$target" "$work/previous" || die "Cannot retain the installed module for rollback"
+    cp -aT -- "$work/previous" "$work/backup" && ln -T -- "$work/backup" "$backup" ||
+        die "Cannot preserve a rollback backup"
+    info "Previous module saved at $backup"
+
+    rollback=yes
+    mv -fT -- "$work/replacement" "$target" || die "Cannot atomically replace $target"
+    depmod -a "$KVER" || die "depmod failed for $KVER"
+    rollback=no
+    info "Module in place at ${target}"
+)
+
 do_build() (
+    require_unprivileged
+    [[ "$#" = 1 && "$1" = *.ko ]] || die "Usage: $0 build OUTPUT.ko"
+    local output="$1" built checksum SOURCE_VERSION temp_root="${TMPDIR:-/tmp}"
     check_bc250
     check_deps
-    local temp_root="${TMPDIR:-/tmp}"
-    # A user-owned TMPDIR parent could replace a root build's private directory.
-    if (( EUID == 0 )); then temp_root=/tmp; fi
-    BUILDDIR="$(mktemp -d "$temp_root/bc250-40cu-build.XXXXXXXX")" ||
-        die "Cannot create private build directory"
+    BUILDDIR="$(mktemp -d "$temp_root/bc250-build.XXXXXXXX")" || die "Cannot create private build directory"
     trap 'rm -rf -- "$BUILDDIR"' EXIT
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
+    unset APT_CONFIG
     find_source
     patch_source
-    local built
     built="$(build_module)" || die "Cannot build amdgpu module"
-    install_module "$built"
-    echo "" >&2
-    info "Done! Patched amdgpu module installed."
-    info "Next: sudo ./scripts/bc250-enable-40cu.sh enable"
+    (umask 077; set -C; cat -- "$built" > "$output") ||
+        die "Cannot write a new module to $output"
+    checksum="$(sha256sum < "$output")" || die "Cannot hash the built module"
+    info "Build complete. Pass the source version and SHA-256 below to install."
+    printf '%s %s\n' "$SOURCE_VERSION" "${checksum%% *}"
 )
 
+do_install() {
+    require_root install
+    [[ "$#" = 2 && "$2" =~ ^[0-9a-fA-F]{64}$ ]] ||
+        die "Usage: sudo $0 install SOURCE_VERSION SHA256 < OUTPUT.ko"
+    local expected
+    expected="$(kernel_source_version)" || die "Cannot verify the installed kernel source version"
+    [ "$1" = "$expected" ] || die "Build source version $1 does not match the installed kernel source version $expected"
+    replace_module install "${2,,}" || return
+    info "Refresh the initramfs if it contains amdgpu, then reboot to apply."
+}
+
 do_enable() {
+    require_root enable
     printf '# BC-250 40 CU re-enablement\noptions amdgpu bc250_cc_write_mode=3\n' > "$CONF40"
     info "40 CU mode configured in ${CONF40}"
     if ! ( set +o pipefail; modinfo amdgpu 2>/dev/null | grep -qa 'bc250_cc_write_mode' ); then
-        warn "Patched module not detected. Run: sudo $0 build"
+        warn "Patched module not detected. Build and install it first. See $0 --help."
         rm -f "$CONF40"
         exit 1
     fi
@@ -382,6 +520,7 @@ do_enable() {
 }
 
 do_disable() {
+    require_root disable
     rm -f "$CONF40"
     info "40 CU config removed. Rebooting to stock 24 CU..."
     sleep 2
@@ -389,15 +528,12 @@ do_disable() {
 }
 
 do_restore() {
-    local target="${MODPATH}"
-    if [ -f "${target}.zst" ]; then target="${target}.zst"; fi
-    local backup
-    backup="$(ls -1 "${target}.bc250-backup-"* 2>/dev/null | head -1)"
-    [ -n "$backup" ] || die "No backup found"
-    cp "$backup" "$target"
-    rm -f "$CONF40"
-    depmod -a "$KVER"
-    info "Original module restored. Reboot to apply."
+    require_root restore
+    [[ "$#" -le 1 && "${1:-}" =~ ^[a-zA-Z0-9-]*$ ]] ||
+        die "Usage: sudo $0 restore [BACKUP_SUFFIX]"
+    replace_module restore "${1:-}" || return
+    rm -f -- "$CONF40" || die "Module restored, but cannot remove $CONF40"
+    info "Module restored. Refresh the initramfs if it contains amdgpu, then reboot to apply."
 }
 
 do_status() {
@@ -449,24 +585,23 @@ do_status() {
 
 main() {
 case "${1:-}" in
-    build)   do_build ;;
+    build)   shift; do_build "$@" ;;
+    install) shift; do_install "$@" ;;
     enable)  do_enable ;;
     disable) do_disable ;;
-    restore) do_restore ;;
+    restore) shift; do_restore "$@" ;;
     status)  do_status ;;
     *)
         echo "BC-250 40 CU Re-enablement Tool"
         echo ""
-        echo "Usage: sudo ./scripts/bc250-enable-40cu.sh <command>"
+        echo "Usage: ./scripts/bc250-enable-40cu.sh <command>"
         echo ""
-        echo "  build     Patch, compile, install patched amdgpu (~5 min)"
+        echo "  build OUTPUT.ko        Verify source and build a module as a regular user"
+        echo "  install VERSION SHA256 Install from stdin (sudo)"
         echo "  enable    Activate 40 CU mode and reboot"
         echo "  disable   Return to stock 24 CU and reboot"
         echo "  status    Show current CU state"
-        echo "  restore   Restore original amdgpu module"
-        echo ""
-        echo "Quick start:"
-        echo "  sudo ./scripts/bc250-enable-40cu.sh build && sudo ./scripts/bc250-enable-40cu.sh enable"
+        echo "  restore [BACKUP_SUFFIX] Restore the oldest backup or select one (sudo)"
         echo ""
         echo "Selective mode:"
         echo "  ./scripts/bc250-mode7-mask.sh module-check"

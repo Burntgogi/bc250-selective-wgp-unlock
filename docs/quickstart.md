@@ -12,17 +12,30 @@ If the doctor reports that mode7 is missing, build and install the patched
 module:
 
 ```bash
-sudo ./scripts/bc250-enable-40cu.sh build
-sudo reboot
+build_info="$(./scripts/bc250-enable-40cu.sh build ./amdgpu.ko)" &&
+  read -r source_version checksum <<< "$build_info" &&
+  sudo ./scripts/bc250-enable-40cu.sh install "$source_version" "$checksum" < ./amdgpu.ko
 ```
 
-Packaged kernel sources are extracted into a fresh private build directory,
-which is removed when the build exits. Extraction or compilation failure stops
-installation; an old module is never accepted as a successful new build. Build
-logs go to stderr, separately from the resulting module path.
+Run `build` as your regular user. Install the matching Debian header package
+and refresh the system APT indexes first if needed. The helper checks that the
+running kernel's installed image and headers agree on the exact Debian
+`linux` source version. It downloads that version of `linux-source-<series>`
+from an authenticated APT source, verifies the package SHA-256 and metadata,
+and extracts it into a private workspace. Configure APT to authenticate its
+repositories with their signing keys. If the exact package is unavailable,
+use a signed Debian archive that carries it or boot a kernel whose exact
+source is available.
 
-Existing source trees under `/usr/src` are still administrator-trusted inputs
-and are patched and built in place. Use only trusted kernel sources.
+The build writes a new `amdgpu.ko` and prints its source version and SHA-256.
+Use those values and run the privileged step from a reviewed checkout.
+Installation checks both values and the module's kernel release, then atomically
+replaces the installed module and retains a backup. See [rollback](troubleshooting.md#restore-the-previous-amdgpu-module).
+
+If your initramfs includes amdgpu, refresh it before rebooting. On Debian
+with initramfs-tools, run `sudo update-initramfs -u -k "$(uname -r)"`. On a
+dracut system, run `sudo dracut --force --kver "$(uname -r)"`. Reboot after
+the applicable command succeeds.
 
 After reboot:
 

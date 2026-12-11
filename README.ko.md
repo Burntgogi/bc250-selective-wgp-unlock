@@ -37,8 +37,11 @@ less docs/quickstart.md
 
 ```bash
 # 1. mode7이 아직 없다면 패치된 amdgpu를 빌드합니다.
-sudo ./scripts/bc250-enable-40cu.sh build
-sudo reboot
+build_info="$(./scripts/bc250-enable-40cu.sh build ./amdgpu.ko)" &&
+  read -r source_version checksum <<< "$build_info" &&
+  sudo ./scripts/bc250-enable-40cu.sh install "$source_version" "$checksum" < ./amdgpu.ko
+
+# initramfs에 amdgpu가 있으면 갱신한 뒤 재부팅합니다. Quickstart를 참고하세요.
 
 # 2. 모델 파일 없이 현재 구성을 검증합니다.
 ./scripts/bc250-fast-kernel-suite.sh gate
@@ -103,8 +106,8 @@ sudo reboot
 ## 요구 사항
 
 - BC-250 하드웨어가 있는 Linux 시스템
-- 실행 중인 커널과 맞는 kernel headers/source
-- `gcc`, `make`, `zstd`, `patch`
+- 빌드에는 실행 중인 커널과 일치하는 Debian 헤더와 인증된 APT 저장소의 동일한 소스 패키지 버전이 필요합니다.
+- `gcc`, `make`, `kmod`, `util-linux` 및 모듈 압축 형식에 따라 `zstd` 또는 `xz-utils`
 - Vulkan runtime, RADV, `vulkaninfo`
 - compute verifier 빌드를 위한 `glslangValidator`
 
