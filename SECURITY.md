@@ -17,10 +17,12 @@ is not granted.
 
 ## Privileged Execution
 
-Building and changing masks require trusted kernel sources and an explicitly
-authorized administrator invocation. Packaged sources and patch fragments use
-fresh private temporary directories; failed extraction or compilation cannot
-fall back to a previous build artifact.
+The build runs as a regular user with the exact Debian `linux` source version
+identified by the installed image and headers. It verifies the authenticated
+APT download and package metadata before extracting or patching. Installation
+requires a separate administrator invocation with the source version and
+SHA-256 from that build. The installer verifies the version and staged module, preserves a backup, and atomically
+replaces the on-disk module. A failed `depmod` triggers rollback.
 
 Reboot-resuming queues install root-owned script snapshots instead of executing
 a mutable checkout on later boots. Installation, state, service, and mask

@@ -20,8 +20,8 @@ release scrub prints no local/private matches
 ```
 
 These checks require Bash and Python 3 and can run without root or BC-250
-hardware. The build regressions exercise private extraction, cleanup, compiler
-failure, and stale-artifact rejection. Resume regressions exercise installed
+hardware. The build regressions exercise package version and checksum checks, private extraction, compiler failure,
+stale-artifact rejection, and the installer rollback with mocked module tools. Resume regressions exercise installed
 snapshots after checkout changes and unsafe-path rejection with simulated root
 ownership in temporary fixtures. They do not install a kernel module, register
 a real service, reboot, or establish on-hardware stability.
