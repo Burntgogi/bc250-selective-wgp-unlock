@@ -16,7 +16,7 @@ builds on.
 
 ## License Boundaries
 
-Original contributions are MIT-licensed. See `LICENSE`.
+Original contributions are licensed under MITNC-1.0. See `LICENSE`.
 
 The build helper `scripts/bc250-enable-40cu.sh` is derived from the original
 BC-250 build helper. The local upstream copy carried a GPL-2.0 notice, so this
@@ -29,4 +29,4 @@ The patch header records the original project with `Based-on` and signs off the
 downstream modifications separately.
 
 New scripts, docs, tests, CI, and release metadata in this repository are
-intended to be MIT-licensed unless a file states otherwise.
+intended to be licensed under MITNC-1.0 unless a file states otherwise.

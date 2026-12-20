@@ -110,7 +110,7 @@ sudo reboot
 
 ## 라이선스
 
-이 저장소의 신규 기여분은 MIT 라이선스입니다. [LICENSE](LICENSE)를
+이 저장소의 신규 기여분은 MITNC-1.0 라이선스입니다. [LICENSE](LICENSE)를
 참고하십시오.
 
 원본 BC-250 unlock 작업에서 파생된 일부 파일은 별도 출처 또는 라이선스
