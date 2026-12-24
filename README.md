@@ -35,8 +35,11 @@ The short path is:
 
 ```bash
 # 1. Build a patched amdgpu if mode7 is not already available.
-sudo ./scripts/bc250-enable-40cu.sh build
-sudo reboot
+build_info="$(./scripts/bc250-enable-40cu.sh build ./amdgpu.ko)" &&
+  read -r source_version checksum <<< "$build_info" &&
+  sudo ./scripts/bc250-enable-40cu.sh install "$source_version" "$checksum" < ./amdgpu.ko
+
+# Refresh the initramfs if it contains amdgpu, then reboot. See the Quickstart.
 
 # 2. Verify the current configuration without model files.
 ./scripts/bc250-fast-kernel-suite.sh gate
@@ -100,8 +103,8 @@ sudo reboot
 ## Requirements
 
 - Linux with BC-250 hardware
-- Kernel headers/source matching the running kernel
-- `gcc`, `make`, `zstd`, `patch`
+- Matching Debian kernel headers and exact kernel source version in an authenticated APT repository for the build helper
+- `gcc`, `make`, `kmod`, `util-linux`, and `zstd` or `xz-utils` for a compressed module
 - Vulkan runtime, RADV, `vulkaninfo`
 - `glslangValidator` for the compute verifiers
 

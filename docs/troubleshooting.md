@@ -5,15 +5,37 @@
 The loaded `amdgpu` module was not built with this repository's mode7 patch.
 
 ```bash
-sudo ./scripts/bc250-enable-40cu.sh build
-sudo reboot
+build_info="$(./scripts/bc250-enable-40cu.sh build ./amdgpu.ko)" &&
+  read -r source_version checksum <<< "$build_info" &&
+  sudo ./scripts/bc250-enable-40cu.sh install "$source_version" "$checksum" < ./amdgpu.ko
 ```
+
+Refresh the initramfs if it contains amdgpu, then reboot. Follow the
+[Quickstart](quickstart.md#1-check-the-system) for the applicable command.
 
 After reboot:
 
 ```bash
 ./scripts/bc250-mode7-mask.sh module-check
 ```
+
+## Restore the previous amdgpu module
+
+If `depmod` fails during installation, the script restores the previous module
+and retries `depmod`. If that retry fails, repair the module index with
+`sudo depmod -a "$(uname -r)"` before rebooting. Each replacement prints the
+path of its retained backup, including the part after `.bc250-backup-`.
+
+To restore the oldest retained backup for the active kernel and clear the
+40 CU configuration, run:
+
+~~~bash
+sudo ./scripts/bc250-enable-40cu.sh restore
+~~~
+
+To choose a specific backup, pass its suffix, such as
+`20261212T123000123456789Z-abcdefgh`, after `restore`. Refresh the initramfs if needed
+and reboot using the same procedure as installation.
 
 ## `vulkaninfo` only shows llvmpipe
 

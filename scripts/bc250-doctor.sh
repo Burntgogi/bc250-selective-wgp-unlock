@@ -118,7 +118,7 @@ check_hardware() {
 	if safe_modinfo_has 'bc250_cc_write_mode'; then
 		ok "amdgpu module advertises bc250_cc_write_mode"
 	else
-		fail "amdgpu module does not advertise bc250_cc_write_mode; run sudo ./scripts/bc250-enable-40cu.sh build" || rc=1
+		fail "amdgpu module does not advertise bc250_cc_write_mode; see docs/quickstart.md for the build and install steps" || rc=1
 	fi
 
 	if safe_modinfo_has '7=coherent-disable-cus'; then
@@ -152,7 +152,7 @@ Next commands:
      docs/quickstart.md
 
   2. If mode7 is not available:
-     sudo ./scripts/bc250-enable-40cu.sh build
+     Follow docs/quickstart.md to build as a regular user and install with sudo.
      sudo reboot
 
   3. Validate the current configuration without model files:
